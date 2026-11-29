@@ -36,3 +36,9 @@ ios
 
 build
 build**.apk
+
+# Test coverage reports
+coverage/
+
+# IDE settings
+.idea/

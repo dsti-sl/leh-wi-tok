@@ -1,0 +1,65 @@
+name: CI
+
+# Runs the same checks a developer runs locally with `npm run validate` and
+# `npm run test:ci`, on every pull request and on every push to a long-lived
+# branch. The EAS workflows under .eas/workflows build and submit the app; this
+# one only checks the code.
+on:
+  pull_request:
+  push:
+    branches:
+      - development
+      - staging
+      - main
+
+# A new push to a pull request makes its run in flight irrelevant, so cancel
+# it. Runs on development, staging and main are never cancelled, so every
+# merged commit keeps its own result and a red one can be traced to its merge.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Type-check, lint, format and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Git hooks are for developer machines; skip installing them here.
+      HUSKY: 0
+    steps:
+      - uses: actions/checkout@v5
+
+      # The Node version comes from .nvmrc, the same file developers use.
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check
+        run: npm run type-check
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Check formatting
+        run: npm run format:check
+
+      # Fails if a test fails or coverage drops below the thresholds in
+      # package.json.
+      - name: Test with coverage
+        run: npm run test:ci
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: coverage
+          path: coverage/
+          if-no-files-found: ignore
