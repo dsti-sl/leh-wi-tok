@@ -317,6 +317,31 @@ npm run security-check    # Run security checks
 npm run expo-doctor       # Run Expo doctor
 ```
 
+### Testing
+
+Tests run with [Jest](https://jestjs.io/) through the `jest-expo` preset.
+
+- **Where tests live**: in a `__tests__` folder next to the code, one test file
+  per source file. `utils/guest.ts` is tested in `utils/__tests__/guest.test.ts`.
+- **One behaviour per test**, named for the behaviour, so a failure says what
+  broke.
+- **No real network, storage or timers.** AsyncStorage is replaced by its
+  in-memory mock for every test (see `moduleNameMapper` in `package.json`);
+  clear it in `beforeEach`.
+- **A bug fix comes with a test** that fails without the fix.
+- **Coverage thresholds** are set per file under `jest.coverageThreshold` in
+  `package.json`. When you add tests for a new file, add its threshold there so
+  its coverage cannot slip back. `utils/index.ts` sits at 98%, not 100%,
+  because one guard in `isValidSierraLeoneLocalNumber` can never be reached by
+  its only caller.
+
+### Continuous Integration
+
+`.github/workflows/ci.yml` runs on every pull request, and on every push to
+`development`, `staging` and `main`. It runs, in order: `npm run type-check`,
+`npm run lint`, `npm run format:check` and `npm run test:ci`. A pull request
+should not be merged while it is red.
+
 ### Pre-commit & Pre-push Hooks
 
 **Pre-commit Hook** (runs automatically on `git commit`):
