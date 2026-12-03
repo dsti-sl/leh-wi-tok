@@ -34,7 +34,7 @@ import { Ionicons } from '@expo/vector-icons';
 import NetInfo from '@react-native-community/netinfo';
 
 import { Colors } from '@/constants/Colors';
-import { getBaseUrl, getToken } from '@/utils';
+import { getBaseUrl } from '@/utils';
 
 interface VideoQuality {
   quality: string;
@@ -114,8 +114,8 @@ const NETWORK_QUALITY_MAP: Record<string, string> = {
   hspa: '240p',
   '4g': '480p',
   lte: '480p',
-  wifi: '720p',
-  ethernet: '720p',
+  wifi: '240p',
+  ethernet: '240p',
   unknown: '240p',
   none: '144p',
 };
@@ -145,11 +145,12 @@ const VideoPlayerComponent: React.FC<VideoPlayerComponentProps> = ({
 
   const [videoInfo, setVideoInfo] = useState<VideoInfo | null>(null);
   const [selectedQuality, setSelectedQuality] = useState<string>('auto');
-  const [currentStreamUrl, setCurrentStreamUrl] = useState<string>(uri);
+  const [currentStreamUrl, setCurrentStreamUrl] = useState<string>(
+    enableAdaptiveStreaming && videoId ? '' : uri,
+  );
   const [showQualityMenu, setShowQualityMenu] = useState(false);
   const [connectionType, setConnectionType] = useState<string>('unknown');
   const [isBuffering, setIsBuffering] = useState(false);
-  const [token, setToken] = useState<string | null>(null);
   const [usingFallback, setUsingFallback] = useState(false);
   const [showControls, setShowControls] = useState(true);
   const [frameAspectRatio, setFrameAspectRatio] = useState(VIDEO_ASPECT_RATIO);
@@ -157,21 +158,6 @@ const VideoPlayerComponent: React.FC<VideoPlayerComponentProps> = ({
 
   const playerRef = useRef<React.ComponentRef<typeof VideoView> | null>(null);
   const hasAppliedInitialTimeRef = useRef(false);
-
-  useEffect(() => {
-    if (enableAdaptiveStreaming) {
-      const initializeData = async () => {
-        try {
-          const storedToken = await getToken();
-          setToken(storedToken);
-        } catch (error) {
-          console.error('Error initializing adaptive video player:', error);
-          setErrorMessage('Failed to initialize video player');
-        }
-      };
-      initializeData();
-    }
-  }, [enableAdaptiveStreaming]);
 
   useEffect(() => {
     if (!enableAdaptiveStreaming) return;
@@ -198,14 +184,12 @@ const VideoPlayerComponent: React.FC<VideoPlayerComponentProps> = ({
   }, [showControls, showQualityMenu, enableAdaptiveStreaming]);
 
   const player = useVideoPlayer(
-    {
-      uri: enableAdaptiveStreaming ? currentStreamUrl : uri,
-      headers: {
-        ...headers,
-        ...(enableAdaptiveStreaming &&
-          token && { Authorization: `Token ${token}` }),
-      },
-    },
+    enableAdaptiveStreaming && !currentStreamUrl
+      ? null
+      : {
+          uri: enableAdaptiveStreaming ? currentStreamUrl : uri,
+          headers: { ...headers },
+        },
     playerInstance => {
       if (playerInstance) {
         try {
@@ -271,6 +255,7 @@ const VideoPlayerComponent: React.FC<VideoPlayerComponentProps> = ({
       setIsBuffering(status.status === 'loading');
     });
 
+    setIsBuffering(player.status === 'loading');
     return () => {
       try {
         subscription?.remove();
@@ -278,7 +263,7 @@ const VideoPlayerComponent: React.FC<VideoPlayerComponentProps> = ({
         console.warn('Error removing player subscription:', error);
       }
     };
-  }, [player, videoId, currentStreamUrl, headers]);
+  }, [player]);
 
   useEffect(() => {
     if (!player || !onEnd) return;
@@ -345,9 +330,6 @@ const VideoPlayerComponent: React.FC<VideoPlayerComponentProps> = ({
       setHasError(false);
 
       const baseUrl = getBaseUrl();
-      const authHeaders = token
-        ? { Authorization: `Token ${token}` as const }
-        : {};
 
       // Try adaptive streaming endpoint first (auth optional; guests use curriculum file policy)
       try {
@@ -355,7 +337,6 @@ const VideoPlayerComponent: React.FC<VideoPlayerComponentProps> = ({
           headers: {
             'Content-Type': 'application/json',
             Accept: 'application/json',
-            ...authHeaders,
             ...headers,
           },
         });
@@ -373,9 +354,6 @@ const VideoPlayerComponent: React.FC<VideoPlayerComponentProps> = ({
 
           if (info.hasQualities && info.qualities?.length > 0) {
             setSelectedQuality('auto');
-            const recommended = getRecommendedQuality();
-            const url = getStreamUrl(info, recommended);
-            setCurrentStreamUrl(url);
           } else {
             setSelectedQuality('original');
             setCurrentStreamUrl(info.originalUrl);
@@ -394,6 +372,7 @@ const VideoPlayerComponent: React.FC<VideoPlayerComponentProps> = ({
       }
 
       setCurrentStreamUrl(uri);
+      setSelectedQuality('original');
       setUsingFallback(true);
     } catch (err) {
       const errorMessage =
@@ -405,13 +384,13 @@ const VideoPlayerComponent: React.FC<VideoPlayerComponentProps> = ({
     } finally {
       setIsLoading(false);
     }
-  }, [videoId, token, headers, onError, uri, enableAdaptiveStreaming]);
+  }, [videoId, headers, onError, uri, enableAdaptiveStreaming]);
 
   useEffect(() => {
     if (enableAdaptiveStreaming && videoId) {
       loadVideoInfo();
     }
-  }, [enableAdaptiveStreaming, videoId, token, loadVideoInfo]);
+  }, [enableAdaptiveStreaming, videoId, loadVideoInfo]);
 
   useEffect(() => {
     if (!enableAdaptiveStreaming) {
@@ -423,105 +402,45 @@ const VideoPlayerComponent: React.FC<VideoPlayerComponentProps> = ({
     }
   }, [uri, enableAdaptiveStreaming]);
 
-  const getRecommendedQuality = useCallback((): string => {
-    const type = connectionType.toLowerCase();
-    return NETWORK_QUALITY_MAP[type] || '240p';
-  }, [connectionType]);
-
-  const buildStreamUrl = useCallback(
-    (quality?: string): string => {
-      const baseUrl = getBaseUrl();
-      if (!videoId) {
-        return uri;
-      }
-
-      const params = new URLSearchParams({ id: videoId });
-      if (quality && quality !== 'original') {
-        params.set('quality', quality);
-      }
-
-      if (token) {
-        params.set('token', token);
-      }
-
-      return `${baseUrl}/video/stream?${params.toString()}`;
-    },
-    [videoId, token, uri],
+  const qualityOptions = useMemo(
+    () =>
+      QUALITY_ORDER.flatMap(
+        quality =>
+          videoInfo?.qualities?.filter(
+            stream => stream.quality === quality && stream.streamUrl,
+          ) ?? [],
+      ),
+    [videoInfo],
   );
+  const targetQuality = NETWORK_QUALITY_MAP[connectionType] ?? '240p';
+  const recommendedQuality =
+    qualityOptions.find(
+      stream =>
+        QUALITY_ORDER.indexOf(stream.quality) >=
+        QUALITY_ORDER.indexOf(targetQuality),
+    )?.quality ??
+    qualityOptions[qualityOptions.length - 1]?.quality ??
+    'original';
 
-  const getStreamUrl = useCallback(
-    (info: VideoInfo, quality: string): string => {
-      if (quality === 'original') {
-        let originalUrl = info.originalUrl;
-        // Convert HTTP to HTTPS if base URL is HTTPS
-        if (
-          originalUrl.startsWith('http://') &&
-          getBaseUrl().startsWith('https://')
-        ) {
-          originalUrl = originalUrl.replace('http://', 'https://');
-        }
-        return originalUrl;
-      }
-
-      if (!info.hasQualities) {
-        let originalUrl = info.originalUrl;
-        // Convert HTTP to HTTPS if base URL is HTTPS
-        if (
-          originalUrl.startsWith('http://') &&
-          getBaseUrl().startsWith('https://')
-        ) {
-          originalUrl = originalUrl.replace('http://', 'https://');
-        }
-        return originalUrl;
-      }
-
-      const qualityOption = info.qualities?.find(q => q.quality === quality);
-      if (qualityOption) {
-        let finalUrl = qualityOption.streamUrl;
-
-        // Convert HTTP to HTTPS if base URL is HTTPS
-        if (
-          finalUrl.startsWith('http://') &&
-          getBaseUrl().startsWith('https://')
-        ) {
-          finalUrl = finalUrl.replace('http://', 'https://');
-        }
-
-        // Convert relative URL to absolute URL if needed
-        if (finalUrl.startsWith('/')) {
-          const baseUrl = getBaseUrl();
-          finalUrl = `${baseUrl}${finalUrl}`;
-        }
-
-        return finalUrl;
-      }
-
-      const fallback = info.qualities?.[0];
-      let fallbackUrl = fallback ? fallback.streamUrl : info.originalUrl;
-
-      // Convert HTTP to HTTPS if base URL is HTTPS
-      if (
-        fallbackUrl.startsWith('http://') &&
-        getBaseUrl().startsWith('https://')
-      ) {
-        fallbackUrl = fallbackUrl.replace('http://', 'https://');
-      }
-      return fallbackUrl;
-    },
-    [],
-  );
+  const getStreamUrl = useCallback((info: VideoInfo, quality: string) => {
+    const streamUrl =
+      info.qualities?.find(stream => stream.quality === quality)?.streamUrl ??
+      info.originalUrl;
+    if (streamUrl.startsWith('/')) return getBaseUrl() + streamUrl;
+    return getBaseUrl().startsWith('https://')
+      ? streamUrl.replace(/^http:\/\//, 'https://')
+      : streamUrl;
+  }, []);
 
   // ===== AUTO-SELECT QUALITY ON NETWORK CHANGE =====
   useEffect(() => {
     if (
       videoInfo &&
       selectedQuality === 'auto' &&
-      currentStreamUrl &&
       !usingFallback &&
       enableAdaptiveStreaming
     ) {
-      const recommended = getRecommendedQuality();
-      const newUrl = getStreamUrl(videoInfo, recommended);
+      const newUrl = getStreamUrl(videoInfo, recommendedQuality);
 
       if (newUrl !== currentStreamUrl) {
         setCurrentStreamUrl(newUrl);
@@ -531,7 +450,7 @@ const VideoPlayerComponent: React.FC<VideoPlayerComponentProps> = ({
     connectionType,
     videoInfo,
     selectedQuality,
-    getRecommendedQuality,
+    recommendedQuality,
     getStreamUrl,
     currentStreamUrl,
     usingFallback,
@@ -547,58 +466,28 @@ const VideoPlayerComponent: React.FC<VideoPlayerComponentProps> = ({
         return;
       }
 
-      // Don't access player.currentTime here as it may be stale
-      let newUrl: string;
-
-      if (quality === 'auto' && videoInfo && !usingFallback) {
-        const recommended = getRecommendedQuality();
-        newUrl = getStreamUrl(videoInfo, recommended);
-      } else if (videoInfo && !usingFallback) {
-        newUrl = getStreamUrl(videoInfo, quality);
-      } else {
-        newUrl =
-          quality === 'auto'
-            ? buildStreamUrl(getRecommendedQuality())
-            : buildStreamUrl(quality);
+      if (videoInfo && !usingFallback) {
+        setCurrentStreamUrl(
+          getStreamUrl(
+            videoInfo,
+            quality === 'auto' ? recommendedQuality : quality,
+          ),
+        );
       }
-
-      // Simply update the URL - useVideoPlayer will handle recreation
-      setCurrentStreamUrl(newUrl);
     },
     [
       videoInfo,
-      getRecommendedQuality,
+      recommendedQuality,
       getStreamUrl,
       usingFallback,
       enableAdaptiveStreaming,
-      buildStreamUrl,
     ],
   );
 
-  const getQualityLabel = useCallback((): string => {
-    if (!enableAdaptiveStreaming) {
-      return 'Original';
-    }
-    if (selectedQuality === 'auto') {
-      const recommended = getRecommendedQuality();
-      return `Auto (${QUALITY_LABELS[recommended] || recommended})`;
-    }
-    return QUALITY_LABELS[selectedQuality] || selectedQuality;
-  }, [
-    selectedQuality,
-    getRecommendedQuality,
-    usingFallback,
-    enableAdaptiveStreaming,
-  ]);
-
-  const qualityOptions = useMemo(() => {
-    return QUALITY_ORDER.map(quality => {
-      return {
-        quality,
-        stream: videoInfo?.qualities?.find(q => q.quality === quality),
-      };
-    });
-  }, [videoInfo?.qualities]);
+  const qualityLabel =
+    selectedQuality === 'auto'
+      ? `Auto (${QUALITY_LABELS[recommendedQuality] ?? recommendedQuality})`
+      : (QUALITY_LABELS[selectedQuality] ?? selectedQuality);
 
   const handleVideoTap = useCallback(() => {
     if (enableAdaptiveStreaming) {
@@ -792,7 +681,7 @@ const VideoPlayerComponent: React.FC<VideoPlayerComponentProps> = ({
             onPress={handleQualityButtonPress}
             activeOpacity={0.7}
           >
-            <Text style={styles.qualityButtonText}>{getQualityLabel()}</Text>
+            <Text style={styles.qualityButtonText}>{qualityLabel}</Text>
           </TouchableOpacity>
         </View>
       )}
@@ -841,7 +730,7 @@ const VideoPlayerComponent: React.FC<VideoPlayerComponentProps> = ({
                   </TouchableOpacity>
                 )}
 
-                {qualityOptions.map(option => (
+                {(!usingFallback ? qualityOptions : []).map(option => (
                   <TouchableOpacity
                     key={option.quality}
                     style={[
@@ -856,13 +745,8 @@ const VideoPlayerComponent: React.FC<VideoPlayerComponentProps> = ({
                       {QUALITY_LABELS[option.quality] || option.quality}
                     </Text>
                     <Text style={styles.qualitySubtext}>
-                      {option.stream
-                        ? `${option.stream.resolution} • ${(
-                            option.stream.size /
-                            1024 /
-                            1024
-                          ).toFixed(1)}MB`
-                        : 'Will stream best available for this video'}
+                      {option.resolution} •{' '}
+                      {(option.size / 1024 / 1024).toFixed(1)}MB
                     </Text>
                   </TouchableOpacity>
                 ))}
