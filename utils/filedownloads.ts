@@ -48,9 +48,6 @@ const readCachedMetadata = async (
   metadataPath: string,
 ): Promise<CachedAssetMetadata | null> => {
   try {
-    const metadataInfo = await FileSystem.getInfoAsync(metadataPath);
-    if (!metadataInfo.exists) return null;
-
     const rawMetadata = await FileSystem.readAsStringAsync(metadataPath);
     return JSON.parse(rawMetadata) as CachedAssetMetadata;
   } catch {
@@ -153,13 +150,13 @@ export async function fileDownloads(
       : BASE_URL;
 
     const downloadUrl = `${baseUrlClean}/file/download?id=${fileId}`;
+    if (await isCachedFileFresh(localPath, metadataPath, options)) {
+      return toFileUri(localPath);
+    }
+
     const dirInfo = await FileSystem.getInfoAsync(assetsDir);
     if (!dirInfo.exists) {
       await FileSystem.makeDirectoryAsync(assetsDir, { intermediates: true });
-    }
-
-    if (await isCachedFileFresh(localPath, metadataPath, options)) {
-      return toFileUri(localPath);
     }
 
     const token = await getToken();

@@ -7,12 +7,25 @@ import { fileDownloads } from '@/utils/filedownloads';
 const TRANSLATION_PAGE_SIZE = 100;
 const TRANSLATION_REQUEST_TIMEOUT_MS = 15000;
 const ASSET_DOWNLOAD_CONCURRENCY = 4;
-const DB_WRITE_BATCH_SIZE = 150;
 const LAST_DICTIONARY_SERVER_SYNC_KEY = 'lastDictionaryServerSync';
 
 // Global sync lock to prevent concurrent sync operations
+const progressListeners = new Set<(progress: DictionarySyncProgress) => void>();
+let latestProgress: DictionarySyncProgress | null = null;
 let activeSyncPromise: Promise<DictionarySyncResult> | null = null;
 let activeSyncAbortController: AbortController | null = null;
+
+const syncObservers = new Set<() => void>();
+const savedWords = new Map<string, LocalDictionaryEntry>();
+
+export const subscribeToDictionarySync = (listener: () => void) => {
+  syncObservers.add(listener);
+  return () => {
+    syncObservers.delete(listener);
+  };
+};
+export const getDictionarySyncProgress = () => latestProgress;
+export const getSavedDictionaryWords = () => Array.from(savedWords.values());
 
 interface ApiTranslationItem {
   id: string;
@@ -68,6 +81,7 @@ export interface DictionarySyncResult {
 }
 
 export interface DictionarySyncProgress {
+  preparedCount: number;
   fetchedCount: number;
   savedCount: number;
   totalCount: number | null;
@@ -195,37 +209,31 @@ const fetchTranslationPage = async (
   return payload;
 };
 
-const runWithConcurrency = async <TInput, TOutput>(
-  items: TInput[],
+// Let all in-flight workers settle before releasing the global sync lock.
+const runWithConcurrency = async <T>(
+  items: T[],
   concurrency: number,
-  worker: (item: TInput) => Promise<TOutput>,
-): Promise<TOutput[]> => {
-  if (items.length === 0) {
-    return [];
-  }
-
-  const results: TOutput[] = new Array(items.length);
-  let currentIndex = 0;
-
+  worker: (item: T) => Promise<void>,
+): Promise<void> => {
+  let index = 0;
+  let stopped = false;
   const consume = async () => {
-    while (currentIndex < items.length) {
-      const index = currentIndex;
-      currentIndex += 1;
-      const item = items[index];
-      if (item === undefined) {
-        return;
+    try {
+      while (!stopped && index < items.length) {
+        const item = items[index++];
+        if (item !== undefined) await worker(item);
       }
-      results[index] = await worker(item);
+    } catch (error) {
+      stopped = true;
+      throw error;
     }
   };
-
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, items.length) }, () =>
-      consume(),
-    ),
+  const results = await Promise.allSettled(
+    Array.from({ length: Math.min(concurrency, items.length) }, consume),
   );
-
-  return results;
+  for (const result of results) {
+    if (result.status === 'rejected') throw result.reason;
+  }
 };
 
 const normalizeCategories = (categories?: string[]): string[] => {
@@ -251,11 +259,16 @@ const transformTranslation = async (
     .filter(tag => tag.category === 'categories')
     .map(tag => tag.title);
 
+  const [illustration, image] = await Promise.all([
+    getCachedAssetPath(item.illustration),
+    getCachedAssetPath(item.gesture),
+  ]);
+
   return {
     word: phrase,
     definition: item.description || 'No description available',
-    illustration: await getCachedAssetPath(item.illustration),
-    image: await getCachedAssetPath(item.gesture),
+    illustration,
+    image,
     partOfSpeech: partOfSpeechTag?.title || null,
     categories: normalizeCategories(categoryTags),
   };
@@ -386,41 +399,41 @@ const _fetchAndInsertTranslationsUnsafe = async (
       return localPath || null;
     };
 
-    const updatedAfter = options.full
-      ? null
-      : await AsyncStorage.getItem(LAST_DICTIONARY_SERVER_SYNC_KEY);
     let page = 1;
     let syncedCount = 0;
     let changedCount = 0;
     let fetchedCount = 0;
     let expectedTotal: number | null = null;
-    let newestUpdatedAt = updatedAfter;
-    let pendingWrites: LocalDictionaryEntry[] = [];
+    let preparedCount = 0;
     let shouldReplaceExisting = options.full === true;
     let hasMorePages = true;
     const emitProgress = (
       progressPage: number,
       progressPageSize = TRANSLATION_PAGE_SIZE,
+      complete = false,
     ) => {
-      const savedCount = syncedCount + pendingWrites.length;
+      const savedCount = syncedCount;
       const percent =
         expectedTotal && expectedTotal > 0
-          ? Math.min(100, Math.round((savedCount / expectedTotal) * 100))
-          : savedCount > 0
-            ? 100
-            : 0;
+          ? Math.min(99, Math.floor((preparedCount / expectedTotal) * 100))
+          : 0;
 
       options.onProgress?.({
+        preparedCount,
         fetchedCount,
         savedCount,
         totalCount: expectedTotal,
         page: progressPage,
         pageSize: progressPageSize,
-        percent,
+        percent: complete ? 100 : percent,
       });
     };
 
     emitProgress(0);
+    const updatedAfter = options.full
+      ? null
+      : await AsyncStorage.getItem(LAST_DICTIONARY_SERVER_SYNC_KEY);
+    let newestUpdatedAt = updatedAfter;
 
     while (hasMorePages) {
       // Check if sync was aborted
@@ -440,39 +453,40 @@ const _fetchAndInsertTranslationsUnsafe = async (
 
       emitProgress(page, payload.meta?.pageSize ?? TRANSLATION_PAGE_SIZE);
 
-      const transformedPage = await runWithConcurrency(
-        pageItems,
-        ASSET_DOWNLOAD_CONCURRENCY,
-        item => transformTranslation(item, getCachedAssetPath),
-      );
-
-      for (const item of transformedPage) {
-        if (!item) {
-          continue;
-        }
-
-        changedCount += 1;
-        pendingWrites.push(item);
-
-        if (pendingWrites.length >= DB_WRITE_BATCH_SIZE) {
-          const batchSize = pendingWrites.length;
-          try {
-            await insertDictionaryData(pendingWrites, {
-              replaceExisting: shouldReplaceExisting,
-            });
-            shouldReplaceExisting = false;
-            syncedCount += batchSize;
-            pendingWrites = [];
-            emitProgress(page, payload.meta?.pageSize ?? TRANSLATION_PAGE_SIZE);
-          } catch (error) {
-            // Database write failed - abort sync to prevent data loss
-            console.error(
-              `[DictionarySync] Failed to write batch of ${batchSize} records. Aborting sync.`,
-            );
-            throw error;
-          }
-        }
+      // Keep updates for the same word in server order while other words download.
+      const groups = new Map<string, ApiTranslationItem[]>();
+      for (const item of pageItems) {
+        const key = item.phrase?.trim().toLowerCase() ?? '';
+        const group = groups.get(key);
+        if (group) group.push(item);
+        else groups.set(key, [item]);
       }
+
+      let writeQueue = Promise.resolve();
+      await runWithConcurrency(
+        Array.from(groups.values()),
+        ASSET_DOWNLOAD_CONCURRENCY,
+        async group => {
+          for (const item of group) {
+            const entry = await transformTranslation(item, getCachedAssetPath);
+            preparedCount += 1;
+            emitProgress(page, payload.meta?.pageSize);
+            if (!entry) continue;
+
+            writeQueue = writeQueue.then(async () => {
+              await insertDictionaryData([entry], {
+                replaceExisting: shouldReplaceExisting,
+              });
+              shouldReplaceExisting = false;
+              syncedCount++;
+              changedCount++;
+              savedWords.set(entry.word.toLowerCase(), entry);
+              emitProgress(page, payload.meta?.pageSize);
+            });
+            await writeQueue;
+          }
+        },
+      );
 
       for (const item of pageItems) {
         if (
@@ -491,23 +505,6 @@ const _fetchAndInsertTranslationsUnsafe = async (
       page += 1;
     }
 
-    if (pendingWrites.length > 0) {
-      const finalBatchSize = pendingWrites.length;
-      try {
-        await insertDictionaryData(pendingWrites, {
-          replaceExisting: shouldReplaceExisting,
-        });
-        syncedCount += finalBatchSize;
-        pendingWrites = [];
-        emitProgress(page - 1);
-      } catch (error) {
-        console.error(
-          `[DictionarySync] Failed to write final batch of ${finalBatchSize} records. Aborting sync.`,
-        );
-        throw error;
-      }
-    }
-
     // CRITICAL: Only update sync timestamp if ALL writes succeeded
     // If we update timestamp after failed writes, those records are lost forever
     if (newestUpdatedAt) {
@@ -517,6 +514,7 @@ const _fetchAndInsertTranslationsUnsafe = async (
       );
     }
 
+    emitProgress(page - 1, TRANSLATION_PAGE_SIZE, true);
     return { syncedCount, changedCount };
   } catch (error) {
     console.error('Error fetching translation data:', error);
@@ -543,6 +541,10 @@ export const fetchAndInsertTranslations = async (
 ): Promise<DictionarySyncResult> => {
   // If a sync is already in progress, return the existing promise
   // This deduplicates concurrent requests from multiple components
+  if (options.onProgress) {
+    progressListeners.add(options.onProgress);
+    if (latestProgress) options.onProgress(latestProgress);
+  }
   if (activeSyncPromise) {
     console.log(
       '[DictionarySync] Sync already in progress, returning existing promise',
@@ -559,7 +561,14 @@ export const fetchAndInsertTranslations = async (
     try {
       console.log('[DictionarySync] Starting new sync operation');
       const result = await _fetchAndInsertTranslationsUnsafe(
-        options,
+        {
+          ...options,
+          onProgress: progress => {
+            latestProgress = progress;
+            syncObservers.forEach(listener => listener());
+            progressListeners.forEach(listener => listener(progress));
+          },
+        },
         activeSyncAbortController?.signal,
       );
       console.log(
@@ -568,6 +577,10 @@ export const fetchAndInsertTranslations = async (
       return result;
     } finally {
       // Always clear the lock, even if sync fails
+      progressListeners.clear();
+      latestProgress = null;
+      savedWords.clear();
+      syncObservers.forEach(listener => listener());
       activeSyncPromise = null;
       activeSyncAbortController = null;
       console.log('[DictionarySync] Sync lock released');
