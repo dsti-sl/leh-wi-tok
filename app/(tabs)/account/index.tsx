@@ -132,13 +132,10 @@ const Account = () => {
     }, [refreshAccount]),
   );
 
-  const syncPercent = syncProgress?.percent ?? 0;
-  const syncProgressLabel =
-    syncProgress?.totalCount && syncProgress.totalCount > 0
-      ? `Saved ${syncProgress.savedCount.toLocaleString()} of ${syncProgress.totalCount.toLocaleString()} records`
-      : isSyncing
-        ? 'Preparing paginated sync...'
-        : '';
+  const syncPercent = syncProgress?.totalCount ? syncProgress.percent : null;
+  const syncProgressLabel = syncProgress?.fetchedCount
+    ? `Prepared ${syncProgress.preparedCount.toLocaleString()}${syncProgress.totalCount ? ` of ${syncProgress.totalCount.toLocaleString()}` : ''} records · ${syncProgress.savedCount.toLocaleString()} saved`
+    : 'Checking for dictionary updates…';
 
   const handleSync = async () => {
     if (isSyncing) {
@@ -146,14 +143,7 @@ const Account = () => {
     }
 
     setIsSyncing(true);
-    setSyncProgress({
-      fetchedCount: 0,
-      savedCount: 0,
-      totalCount: null,
-      page: 0,
-      pageSize: 100,
-      percent: 0,
-    });
+    setSyncProgress(null);
 
     try {
       const { syncedCount, changedCount } = await fetchAndInsertTranslations({
@@ -275,9 +265,7 @@ const Account = () => {
   const settingsItems = [
     {
       key: 'sync-dictionary',
-      label: isSyncing
-        ? `Syncing dictionary ${syncPercent}%`
-        : 'Sync dictionary',
+      label: isSyncing ? 'Syncing dictionary' : 'Sync dictionary',
       icon: 'refresh-cw',
       onPress: handleSync,
       disabled: isSyncing,
@@ -334,13 +322,22 @@ const Account = () => {
                 <Feather name="download-cloud" size={16} color="#ffffff" />
                 <Text style={styles.syncTitle}>Dictionary sync</Text>
               </View>
-              <Text style={styles.syncPercent}>{syncPercent}%</Text>
+              {syncPercent === null ? (
+                <ActivityIndicator color="#fff" />
+              ) : (
+                <Text style={styles.syncPercent}>{syncPercent}%</Text>
+              )}
             </View>
-            <View style={styles.syncProgressTrack}>
-              <View
-                style={[styles.syncProgressFill, { width: `${syncPercent}%` }]}
-              />
-            </View>
+            {syncPercent !== null && (
+              <View style={styles.syncProgressTrack}>
+                <View
+                  style={[
+                    styles.syncProgressFill,
+                    { width: `${syncPercent}%` },
+                  ]}
+                />
+              </View>
+            )}
             <Text style={styles.syncProgressText}>{syncProgressLabel}</Text>
           </View>
         ) : null}

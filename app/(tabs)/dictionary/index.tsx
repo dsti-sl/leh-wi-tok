@@ -1,6 +1,13 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 
 import {
+  ActivityIndicator,
   FlatList,
   Image,
   Platform,
@@ -17,7 +24,13 @@ import { Ionicons } from '@expo/vector-icons';
 
 import ProgressBar from '@/components/common/ProgressBar';
 import { Colors } from '@/constants/Colors';
-import { fetchAndInsertTranslations } from '@/data/dictionary';
+import {
+  fetchAndInsertTranslations,
+  subscribeToDictionarySync,
+  getDictionarySyncProgress,
+  getSavedDictionaryWords,
+  LocalDictionaryEntry,
+} from '@/data/dictionary';
 import {
   DictionaryCategorySummary,
   searchDictionaryByWord,
@@ -25,121 +38,73 @@ import {
   hasDictionaryRecords,
 } from '@/db/retrivedata';
 
-interface DictionaryEntry {
-  word: string;
-  definition: string;
-  illustration: string | null;
-  image: string | null;
-  partOfSpeech: string | null;
-  categories: string[];
-}
-
-interface CategorySummary {
-  name: string;
-  imageSource: string | null;
-}
-
-const index = () => {
+const Dictionary = () => {
   const router = useRouter();
-  const [categories, setCategories] = useState<CategorySummary[]>([]);
+  const [categories, setCategories] = useState<DictionaryCategorySummary[]>([]);
   const [loading, setLoading] = useState(true);
-  const [searchResults, setSearchResults] = useState<DictionaryEntry[]>([]);
-  const [query, setQuery] = useState('');
-  const [syncing, setSyncing] = useState(false);
-  const [syncProgress, setSyncProgress] = useState({
-    percent: 0,
-    savedCount: 0,
-    totalCount: null as number | null,
-  });
-
-  const loadData = useCallback(
-    async (options?: { withRemoteSync?: boolean }) => {
-      try {
-        // Always load from database first to show existing data
-        const categoryData = await fetchDictionaryCategories();
-        setCategories(
-          categoryData.map((item: DictionaryCategorySummary) => ({
-            name: item.name,
-            imageSource: item.imageSource,
-          })),
-        );
-
-        const shouldRemoteSync =
-          options?.withRemoteSync && !(await hasDictionaryRecords());
-
-        // Only seed from the network when the local dictionary table is empty.
-        if (shouldRemoteSync) {
-          setSyncing(true);
-          setSyncProgress({ percent: 0, savedCount: 0, totalCount: null });
-
-          try {
-            await fetchAndInsertTranslations({
-              onProgress: progress => {
-                setSyncProgress({
-                  percent: progress.percent,
-                  savedCount: progress.savedCount,
-                  totalCount: progress.totalCount,
-                });
-              },
-            });
-          } catch (syncError) {
-            console.error('Error syncing dictionary data:', syncError);
-          } finally {
-            setSyncing(false);
-            // Final refresh after sync completes
-            const finalCategoryData = await fetchDictionaryCategories();
-            setCategories(
-              finalCategoryData.map((item: DictionaryCategorySummary) => ({
-                name: item.name,
-                imageSource: item.imageSource,
-              })),
-            );
-          }
-        }
-      } catch (error) {
-        console.error('Error loading dictionary data:', error);
-      }
-    },
+  const [searchResults, setSearchResults] = useState<LocalDictionaryEntry[]>(
     [],
   );
+  const [query, setQuery] = useState('');
+  const syncProgress = useSyncExternalStore(
+    subscribeToDictionarySync,
+    getDictionarySyncProgress,
+  );
+  const syncing = syncProgress !== null;
+  const savedCount = syncProgress?.savedCount;
+  const savedWords = useMemo(getSavedDictionaryWords, [savedCount]);
+  const searchTerm = query.trim().toLowerCase();
 
   useEffect(() => {
-    const initializeData = async () => {
-      setLoading(true);
-      await loadData({ withRemoteSync: true });
-      setLoading(false);
+    const seedIfEmpty = async () => {
+      if (!(await hasDictionaryRecords())) await fetchAndInsertTranslations();
     };
-
-    initializeData();
-  }, [loadData]);
+    seedIfEmpty().catch(error =>
+      console.error('Error syncing dictionary data:', error),
+    );
+  }, []);
 
   useFocusEffect(
     useCallback(() => {
-      loadData();
-    }, [loadData]),
+      let current = true;
+      fetchDictionaryCategories().then(rows => {
+        if (current) {
+          setCategories(rows);
+          setLoading(false);
+        }
+      });
+      return () => {
+        current = false;
+      };
+    }, [syncing]),
   );
 
   useEffect(() => {
-    if (query && query.trim()) {
-      const performSearch = async () => {
-        const results = await searchDictionaryByWord(query);
-        setSearchResults(results);
-      };
-      performSearch();
-    } else {
-      setSearchResults([]);
+    let current = true;
+    setSearchResults([]);
+    if (searchTerm) {
+      searchDictionaryByWord(searchTerm).then(rows => {
+        if (current) setSearchResults(rows);
+      });
     }
-  }, [query]);
+    return () => {
+      current = false;
+    };
+  }, [searchTerm, syncing]);
 
-  const filteredCategories = useMemo<CategorySummary[]>(() => {
-    if (!query?.trim()) {
-      return categories;
-    }
-    const lowerQuery = query.toLowerCase();
-    return categories.filter(cat =>
-      cat.name.toLowerCase().includes(lowerQuery),
+  const visibleWords = useMemo(() => {
+    if (!searchTerm) return savedWords;
+    const matches = new Map(
+      searchResults.map(entry => [entry.word.toLowerCase(), entry]),
     );
-  }, [categories, query]);
+    for (const entry of savedWords) {
+      const key = entry.word.toLowerCase();
+      if (key.includes(searchTerm)) matches.set(key, entry);
+    }
+    return Array.from(matches.values()).sort((a, b) =>
+      a.word.localeCompare(b.word),
+    );
+  }, [savedWords, searchResults, searchTerm]);
 
   return (
     <View style={styles.outerContainer}>
@@ -157,17 +122,23 @@ const index = () => {
               </Text>
             </View>
             <View style={styles.syncProgressContainer}>
-              <ProgressBar
-                progress={syncProgress.percent}
-                width={100}
-                height={6}
-                progressColor={Colors.primary}
-              />
+              {syncProgress.totalCount === null ? (
+                <ActivityIndicator
+                  color={Colors.primary}
+                  style={{ alignSelf: 'flex-start' }}
+                />
+              ) : (
+                <ProgressBar
+                  progress={syncProgress.percent}
+                  width={100}
+                  height={6}
+                  progressColor={Colors.primary}
+                />
+              )}
               <Text style={styles.syncProgressText}>
-                {syncProgress.totalCount
-                  ? `${syncProgress.savedCount} / ${syncProgress.totalCount}`
-                  : `${syncProgress.savedCount} items`}{' '}
-                ({syncProgress.percent}%)
+                {syncProgress.fetchedCount === 0
+                  ? 'Checking for dictionary updates…'
+                  : `Prepared ${syncProgress.preparedCount}${syncProgress.totalCount === null ? '' : ` of ${syncProgress.totalCount}`} · ${syncProgress.savedCount} saved${syncProgress.totalCount ? ` (${syncProgress.percent}%)` : ''}`}
               </Text>
             </View>
           </View>
@@ -196,47 +167,30 @@ const index = () => {
           ) : null}
         </View>
 
-        {loading && categories.length === 0 ? (
-          <View style={styles.initialLoadingContainer}>
-            <Text style={styles.loadingText}>Loading dictionary...</Text>
-          </View>
-        ) : !categories.length ? (
-          <Text style={styles.emptyText}>No data available.</Text>
-        ) : query?.trim() ? (
+        {searchTerm || (syncing && visibleWords.length > 0) ? (
           <FlatList
-            data={searchResults}
-            keyExtractor={(item: DictionaryEntry) => item.word}
+            data={visibleWords}
+            style={
+              !searchTerm && categories.length ? styles.liveWords : undefined
+            }
+            keyExtractor={(item: LocalDictionaryEntry) => item.word}
             contentContainerStyle={styles.searchResultsContainer}
-            renderItem={({ item }: { item: DictionaryEntry }) => (
-              <TouchableOpacity
-                onPress={() =>
-                  router.push({
-                    pathname: '/(tabs)/dictionary/definition',
-                    params: { word: item.word },
-                  })
-                }
-                style={styles.searchResultItem}
-              >
-                <Text style={styles.searchResultText}>{item.word}</Text>
-                <Text style={styles.searchResultCategories}>
-                  {item.categories.join(', ')}
-                </Text>
-              </TouchableOpacity>
-            )}
+            renderItem={() => null}
             ListEmptyComponent={
               <Text style={styles.emptyText}>
                 No words found matching your search.
               </Text>
             }
           />
-        ) : filteredCategories.length > 0 ? (
+        ) : null}
+        {!searchTerm && categories.length > 0 ? (
           <FlatList
-            data={filteredCategories}
+            data={categories}
             keyExtractor={item => item.name}
             contentContainerStyle={styles.categoriesListContent}
             ListHeaderComponent={
               <Text style={styles.categoriesTitle}>
-                Categories ({filteredCategories.length})
+                Categories ({categories.length})
               </Text>
             }
             renderItem={({ item }) => (
@@ -267,16 +221,19 @@ const index = () => {
             )}
           />
         ) : (
-          <Text style={styles.emptyText}>
-            No categories found matching your search.
-          </Text>
+          !searchTerm &&
+          !syncing && (
+            <Text style={styles.emptyText}>
+              {loading ? 'Loading dictionary…' : 'No categories available.'}
+            </Text>
+          )
         )}
       </View>
     </View>
   );
 };
 
-export default index;
+export default Dictionary;
 
 const styles = StyleSheet.create({
   outerContainer: {
@@ -414,6 +371,7 @@ const styles = StyleSheet.create({
     color: '#94a3b8',
     marginTop: 4,
   },
+  liveWords: { maxHeight: '45%' },
   searchResultsContainer: {
     paddingBottom: 20,
   },
