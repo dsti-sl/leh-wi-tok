@@ -173,9 +173,29 @@ const Dictionary = () => {
             style={
               !searchTerm && categories.length ? styles.liveWords : undefined
             }
+            ListHeaderComponent={
+              searchTerm ? null : (
+                <Text style={styles.categoriesTitle}>Downloaded words</Text>
+              )
+            }
             keyExtractor={(item: LocalDictionaryEntry) => item.word}
             contentContainerStyle={styles.searchResultsContainer}
-            renderItem={() => null}
+            renderItem={({ item }) => (
+              <TouchableOpacity
+                onPress={() =>
+                  router.push({
+                    pathname: '/(tabs)/dictionary/definition',
+                    params: { word: item.word },
+                  })
+                }
+                style={styles.searchResultItem}
+              >
+                <Text style={styles.searchResultText}>{item.word}</Text>
+                <Text style={styles.searchResultCategories}>
+                  {item.categories.join(', ')}
+                </Text>
+              </TouchableOpacity>
+            )}
             ListEmptyComponent={
               <Text style={styles.emptyText}>
                 No words found matching your search.
